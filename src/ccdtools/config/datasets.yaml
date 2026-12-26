@@ -388,3 +388,21 @@ datasets:
     # Ignore static mask files that do not integrate with variable files well
       v1:
         - ANT11_masks.nc
+
+  mar3.14_daily_25km_antarctica:
+    # DOI is for the MAR v3.14 model code; the Antarctic output (ftp.climato.be/fettweis/MARv3.14/Antarctica) has no DOI of its own
+    doi: 10.5281/zenodo.13151275
+    path: /g/data/av17/access-nri/cryosphere-data-pool/surface_forcing/mar_v3.14_antarctica
+    display_name: MARv3.14 Daily Surface Mass Balance and Climate Data at 25 km Resolution, forced by ERA5
+    description: Modèle Atmosphérique Régional (MAR) version 3.14 daily surface mass balance and near-surface climate data for Antarctica at 25 km resolution, forced by the ERA5 reanalysis. One file per year from 1979.
+    tags:
+      - antarctica
+      - surface mass balance
+      - climate data
+      - mar
+    extension: nc
+    loader: mar
+    ignore_files:
+    # 2026 is a partial year, and the MARv3.14.3 and MARv3.14.4 2026 files overlap in time; keep a consistent 1979-2025 MARv3.14.3 record
+      v1:
+        - -2026.nc
