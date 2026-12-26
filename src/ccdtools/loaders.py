@@ -533,3 +533,143 @@ def racmo(self, row, **kwargs):
         "time-varying analysis and might consider 'trimming' data to isolate all non-NaN arrays for a given variable.")
         
     return output
+
+def mar(self, row, variables = None, **kwargs):
+    """
+    Custom loader for MAR (Modèle Atmosphérique Régional) datasets.
+
+    Loads the yearly MAR NetCDF files (one file per year, daily output) into a single
+    xarray Dataset with a continuous time axis. MAR files are written by Ferret, so the
+    names of the horizontal dimensions encode the grid's index range (e.g. ``X19_236``,
+    ``Y17_193``) and change between MAR releases. This loader finds them from their
+    ``axis`` attribute and renames them to ``x`` and ``y``.
+
+    Parameters
+    ----------
+    self : object
+        The class instance.
+    row : dict
+        Dictionary containing dataset metadata, including file path, extension,
+        and loading parameters.
+    variables : :class:`str` or :class:`list` of :class:`str`, optional
+        Time-varying variable(s) to keep, e.g. ``'SMB'`` or ``['SMB', 'RU', 'ME']``.
+        Static fields (e.g. ``LON``, ``LAT``, ``MSK``, ``SH``) are always kept as coordinates.
+        Default is ``None`` (keep all variables).
+    **kwargs
+        Additional keyword arguments passed to ``xr.open_mfdataset``.
+
+    Returns
+    -------
+    xr.Dataset
+        MAR data on dimensions ``(time, y, x)``, with ``x`` and ``y`` in metres on the
+        Antarctic polar stereographic grid (EPSG:3031), which is written as the dataset's CRS.
+
+    Raises
+    ------
+    FileNotFoundError
+        If no files matching the criteria are found.
+    KeyError
+        If a requested variable is not in the files.
+
+    Notes
+    -----
+        - ``x`` and ``y`` are converted from km to m.
+        - Singleton dimensions (``SECTOR1_1``, ``ZTQLEV1_1``, ``ZUVLEV1_1``) are squeezed out;
+          their values (e.g. the height of near-surface fields) are kept as scalar coordinates.
+        - Static fields that do not vary in time are set as coordinates and read from the
+          first file only, instead of being repeated for every year.
+        - Units are as written by MAR, e.g. ``SMB`` is in mm water equivalent per day.
+        - Files are opened serially (``parallel = False``) by default: opening many large NetCDF files
+          in parallel has crashed HDF5 (SIGBUS) on NCI Gadi's /g/data.
+        - Each yearly file is one dask chunk along ``time`` by default (``chunks = {"time": -1}``),
+          rather than one chunk per day.
+        - The CRS (EPSG:3031) applies to the Antarctic MAR grid; MAR's own ``LON``/``LAT`` fields
+          match EPSG:3031 to better than 1e-4 degrees.
+    """
+
+    SINGLETON_DIMS = ("SECTOR1_1", "ZTQLEV1_1", "ZUVLEV1_1")
+
+    if isinstance(variables, str):
+        variables = [variables]
+
+    def _find_axis(ds, axis):
+        """Return the name of the dimension whose coordinate has the given ``axis`` attribute."""
+        for dim in ds.dims:
+            if dim in ds.variables and ds[dim].attrs.get("axis") == axis:
+                return dim
+        raise ValueError(f"Could not find a dimension with axis = '{axis}' in MAR file "
+                         f"{ds.encoding.get('source', '')}")
+
+    def _preprocessor(ds):
+        """
+        Standardise one yearly MAR file: rename and rescale the horizontal axes, squeeze
+        singleton dimensions, store static fields as coordinates and subset variables.
+        """
+
+        xdim, ydim = _find_axis(ds, "X"), _find_axis(ds, "Y")
+        ds = ds.rename({xdim: "x", ydim: "y", "TIME": "time"})
+
+        # Convert horizontal axes from km to m
+        ds = ds.assign_coords(
+            x = ("x", ds["x"].values * 1000.0, {**ds["x"].attrs, "units": "m"}),
+            y = ("y", ds["y"].values * 1000.0, {**ds["y"].attrs, "units": "m"}),
+        )
+
+        # Squeeze singleton dimensions, keeping their value as a scalar coordinate
+        ds = ds.squeeze([d for d in SINGLETON_DIMS if d in ds.dims])
+
+        # Static fields become coordinates so they are not concatenated along time
+        static = [v for v in ds.data_vars if "time" not in ds[v].dims]
+        ds = ds.set_coords(static)
+
+        if variables is not None:
+            missing = [v for v in variables if v not in ds.data_vars]
+            if missing:
+                raise KeyError(f"Variable(s) {missing} not found in MAR file. "
+                               f"Available variables: {sorted(ds.data_vars)}")
+            ds = ds[variables]
+
+        return ds
+
+    # Extract parameters from row
+    path, ext, skip_lines, no_data, ignore_dirs, ignore_files, loader, resolutions, static_patterns = self._extract_row_params(row)
+
+    # Normalise lists as needed
+    ignore_dirs = self._normalise_list(ignore_dirs)
+    ignore_files = self._normalise_list(ignore_files)
+
+    # Find files
+    files = self._recursive_find_files(path, ext, ignore_dirs = ignore_dirs, ignore_files = ignore_files)
+
+    # If no files found, raise error
+    if not files:
+        raise FileNotFoundError(
+            f"No files found with extension '{ext}' in {path}"
+        )
+
+    # Get kwargs (or set defaults)
+    combine = kwargs.pop("combine", "by_coords")
+    data_vars = kwargs.pop("data_vars", "minimal")
+    coords = kwargs.pop("coords", "minimal")
+    compat = kwargs.pop("compat", "override")
+    join = kwargs.pop("join", "exact")
+    combine_attrs = kwargs.pop("combine_attrs", "drop_conflicts")
+    parallel = kwargs.pop("parallel", False)
+    chunks = kwargs.pop("chunks", {"time": -1})
+    # chunks are applied as each file is opened, before _preprocessor renames TIME -> time
+    if isinstance(chunks, dict):
+        chunks = {("TIME" if k == "time" else k): v for k, v in chunks.items()}
+
+    output = xr.open_mfdataset(files,
+                            chunks = chunks,
+                            combine = combine,
+                            data_vars = data_vars,
+                            coords = coords,
+                            compat = compat,
+                            join = join,
+                            combine_attrs = combine_attrs,
+                            preprocess = _preprocessor,
+                            parallel = parallel,
+                            **kwargs)
+
+    return output.rio.write_crs("EPSG:3031")
